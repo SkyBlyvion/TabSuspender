@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>My Tab Suspender - Options</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <div class="container">
+      <h1>My Tab Suspender - Options</h1>
+
+      <div class="field">
+        <label for="inactivityMinutes">
+          Suspend tabs after (minutes of inactivity):
+        </label>
+        <input
+          id="inactivityMinutes"
+          type="number"
+          min="1"
+          max="1440"
+          step="1"
+        />
+      </div>
+
+      <div class="field">
+        <label for="checkIntervalMinutes">
+          Check interval (minutes):
+        </label>
+        <input
+          id="checkIntervalMinutes"
+          type="number"
+          min="1"
+          max="1440"
+          step="1"
+        />
+      </div>
+
+      <div class="field checkbox">
+        <label>
+          <input id="ignorePinned" type="checkbox" />
+          Ignore pinned tabs
+        </label>
+      </div>
+
+      <div class="field checkbox">
+        <label>
+          <input id="ignoreAudible" type="checkbox" />
+          Ignore tabs that are playing audio
+        </label>
+      </div>
+
+      <div class="actions">
+        <button id="saveBtn">Save</button>
+        <span id="status" class="status"></span>
+      </div>
+    </div>
+
+    <script src="options.js"></script>
+  </body>
+</html>
