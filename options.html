@@ -10,29 +10,13 @@
       <h1>My Tab Suspender - Options</h1>
 
       <div class="field">
-        <label for="inactivityMinutes">
-          Suspend tabs after (minutes of inactivity):
-        </label>
-        <input
-          id="inactivityMinutes"
-          type="number"
-          min="1"
-          max="1440"
-          step="1"
-        />
+        <label for="inactivityMinutes">Suspend tabs after (minutes of inactivity):</label>
+        <input id="inactivityMinutes" type="number" min="1" max="1440" step="1" />
       </div>
 
       <div class="field">
-        <label for="checkIntervalMinutes">
-          Check interval (minutes):
-        </label>
-        <input
-          id="checkIntervalMinutes"
-          type="number"
-          min="1"
-          max="1440"
-          step="1"
-        />
+        <label for="checkIntervalMinutes">Check interval (minutes):</label>
+        <input id="checkIntervalMinutes" type="number" min="1" max="1440" step="1" />
       </div>
 
       <div class="field checkbox">
@@ -47,6 +31,36 @@
           <input id="ignoreAudible" type="checkbox" />
           Ignore tabs that are playing audio
         </label>
+      </div>
+
+      <hr class="sep" />
+
+      <h2>Whitelist (never suspend)</h2>
+      <p class="hint">
+        One pattern per line. Examples:<br />
+        <code>chatgpt.com</code><br />
+        <code>.openai.com</code><br />
+        <code>https://intranet.local/*</code>
+      </p>
+      <div class="field">
+        <textarea id="whitelistPatterns" class="textarea" placeholder="chatgpt.com"></textarea>
+      </div>
+
+      <hr class="sep" />
+
+      <h2>Auto-refresh rules</h2>
+      <p class="hint">
+        One rule per line using this format:<br />
+        <code>&lt;pattern&gt; | &lt;minutes&gt; | &lt;safeMode&gt;</code><br /><br />
+        Examples:<br />
+        <code>https://example.com/dashboard* | 5 | true</code><br />
+        <code>intranet.local | 2 | true</code><br />
+        <code>https://status.example.com/* | 1 | false</code><br /><br />
+        safeMode=true uses navigation to same URL (GET) and skips risky URLs like checkout/payment/login.
+      </p>
+
+      <div class="field">
+        <textarea id="refreshRules" class="textarea" placeholder="https://example.com/dashboard* | 5 | true"></textarea>
       </div>
 
       <div class="actions">

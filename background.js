@@ -1,50 +1,60 @@
 // background.js (Manifest V3 service worker)
 
-// Clés de stockage
 const STORAGE_KEY_SETTINGS = "settings";
 const STORAGE_KEY_LAST_ACTIVE = "lastActiveById";
 
-// Valeurs par défaut
+const ALARM_SUSPEND = "TAB_SUSPENDER_CHECK";
+const ALARM_REFRESH = "TAB_REFRESH_CHECK";
+
+// Defaults
 const DEFAULT_SETTINGS = {
-  inactivityMinutes: 1,       // suspend après 15 minutes d'inactivité
-  checkIntervalMinutes: 1,     // check toutes les 5 minutes
+  inactivityMinutes: 15,
+  checkIntervalMinutes: 5,
   ignorePinned: true,
-  ignoreAudible: true
+  ignoreAudible: true,
+
+  // NEW: whitelist patterns (never suspend)
+  // examples:
+  // - chatgpt.com
+  // - .openai.com
+  // - https://intranet.local/*
+  whitelistPatterns: ["chatgpt.com"],
+
+  // NEW: auto-refresh rules
+  // one per line in options, parsed to objects:
+  // { pattern: "https://example.com/dashboard*", intervalMinutes: 5, safeMode: true }
+  refreshRules: []
 };
 
-// Récupère les settings stockés (ou valeurs par défaut)
+/**
+ * Storage helpers
+ */
 async function getSettings() {
   const result = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
   return { ...DEFAULT_SETTINGS, ...(result[STORAGE_KEY_SETTINGS] || {}) };
 }
 
-// Sauve les settings
 async function setSettings(settings) {
   await chrome.storage.local.set({
     [STORAGE_KEY_SETTINGS]: { ...DEFAULT_SETTINGS, ...settings }
   });
 }
 
-// Récupère la map des derniers timestamps d'activité
 async function getLastActiveMap() {
   const result = await chrome.storage.local.get(STORAGE_KEY_LAST_ACTIVE);
   return result[STORAGE_KEY_LAST_ACTIVE] || {};
 }
 
-// Sauvegarde la map des derniers timestamps d'activité
 async function setLastActiveMap(map) {
   await chrome.storage.local.set({ [STORAGE_KEY_LAST_ACTIVE]: map });
 }
 
-// Met à jour le timestamp d'un onglet
 async function updateLastActive(tabId) {
   const map = await getLastActiveMap();
-  const now = Date.now();
-  map[String(tabId)] = now;
+  map[String(tabId)] = Date.now();
   await setLastActiveMap(map);
 }
 
-// Nettoie la map pour retirer les onglets fermés
 async function cleanupLastActiveMap(openTabs) {
   const map = await getLastActiveMap();
   const openIds = new Set(openTabs.map((t) => String(t.id)));
@@ -57,74 +67,131 @@ async function cleanupLastActiveMap(openTabs) {
     }
   }
 
-  if (changed) {
-    await setLastActiveMap(map);
+  if (changed) await setLastActiveMap(map);
+}
+
+/**
+ * URL helpers
+ */
+function isHttpUrl(url) {
+  if (!url) return false;
+  return url.startsWith("http://") || url.startsWith("https://");
+}
+
+/**
+ * Pattern matching:
+ * - "chatgpt.com" matches chatgpt.com + subdomains
+ * - ".openai.com" suffix match
+ * - "https://example.com/path*" wildcard match on full URL
+ */
+function matchesPattern(url, patternRaw) {
+  if (!url || !patternRaw) return false;
+
+  let pattern = String(patternRaw).trim();
+  if (!pattern) return false;
+
+  // Normalize
+  pattern = pattern.replace(/^https?:\/\//, (m) => m.toLowerCase());
+
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    const full = url.toLowerCase();
+
+    // Suffix match .example.com
+    if (pattern.startsWith(".")) {
+      const suffix = pattern.toLowerCase();
+      return host.endsWith(suffix);
+    }
+
+    // If pattern looks like a URL (contains "://" or "/")
+    if (pattern.includes("://") || pattern.includes("/")) {
+      // Wildcard match on full URL
+      const rx = wildcardToRegExp(pattern.toLowerCase());
+      return rx.test(full);
+    }
+
+    // Otherwise treat as domain match: example.com matches subdomains too
+    const domain = pattern.toLowerCase();
+    return host === domain || host.endsWith("." + domain);
+  } catch {
+    return false;
   }
 }
 
-// Fonction principale de check + suspend
+function wildcardToRegExp(wildcard) {
+  // Escape regex special chars except '*'
+  const escaped = wildcard.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  const regexStr = "^" + escaped.replace(/\*/g, ".*") + "$";
+  return new RegExp(regexStr);
+}
+
+function isWhitelisted(url, whitelistPatterns) {
+  if (!isHttpUrl(url)) return false;
+  if (!Array.isArray(whitelistPatterns)) return false;
+
+  for (const p of whitelistPatterns) {
+    if (matchesPattern(url, p)) return true;
+  }
+  return false;
+}
+
+/**
+ * SUSPEND loop
+ */
 async function checkAndSuspendTabs() {
   const settings = await getSettings();
-  const {
-    inactivityMinutes,
-    ignorePinned,
-    ignoreAudible
-  } = settings;
+  const { inactivityMinutes, ignorePinned, ignoreAudible, whitelistPatterns } = settings;
 
-  const inactivityMs = inactivityMinutes * 60 * 1000;
+  const inactivityMs = Math.max(1, inactivityMinutes) * 60 * 1000;
   const now = Date.now();
 
-  // Récupère tous les onglets
   const tabs = await chrome.tabs.query({});
-
-  // Nettoie la map des onglets qui n'existent plus
   await cleanupLastActiveMap(tabs);
 
   const lastActiveMap = await getLastActiveMap();
 
   for (const tab of tabs) {
     if (tab.id == null) continue;
-
     const tabId = tab.id;
 
-    // Ne jamais suspendre un onglet actif dans sa fenêtre
+    // Skip non-web pages
+    if (!isHttpUrl(tab.url)) continue;
+
+    // Never suspend whitelisted URLs
+    if (isWhitelisted(tab.url, whitelistPatterns)) {
+      // keep it "fresh" so it doesn't instantly suspend if removed from whitelist later
+      lastActiveMap[String(tabId)] = now;
+      continue;
+    }
+
+    // Never suspend active tab
     if (tab.active) {
       lastActiveMap[String(tabId)] = now;
       continue;
     }
 
-    // Ignore les onglets déjà discardés
-    if (tab.discarded) {
-      continue;
-    }
+    // Skip already discarded
+    if (tab.discarded) continue;
 
-    // Ignore les onglets épinglés si option activée
-    if (ignorePinned && tab.pinned) {
-      continue;
-    }
+    // Skip pinned if enabled
+    if (ignorePinned && tab.pinned) continue;
 
-    // Ignore les onglets audibles si option activée
-    if (ignoreAudible && tab.audible) {
-      continue;
-    }
+    // Skip audible if enabled
+    if (ignoreAudible && tab.audible) continue;
 
-    // Initialise le timestamp pour les onglets qui n'en ont pas encore
+    // Init timestamp if missing
     if (!lastActiveMap[String(tabId)]) {
       lastActiveMap[String(tabId)] = now;
       continue;
     }
 
-    const lastActive = lastActiveMap[String(tabId)];
-    const inactiveFor = now - lastActive;
-
+    const inactiveFor = now - lastActiveMap[String(tabId)];
     if (inactiveFor >= inactivityMs) {
       try {
-        // chrome.tabs.discard renvoie une Promise (MV3)
         await chrome.tabs.discard(tabId);
-        // On met à jour le timestamp pour éviter de spammer
         lastActiveMap[String(tabId)] = now;
       } catch (e) {
-        // En cas d'erreur (onglet non discardable, etc.), on ignore
         console.warn("Failed to discard tab", tabId, e);
       }
     }
@@ -133,73 +200,202 @@ async function checkAndSuspendTabs() {
   await setLastActiveMap(lastActiveMap);
 }
 
-// Création / mise à jour de l'alarme périodique
-async function ensureAlarm() {
+/**
+ * Refresh rules
+ *
+ * refreshRules[] items:
+ * {
+ *   pattern: string,
+ *   intervalMinutes: number,
+ *   safeMode: boolean
+ * }
+ *
+ * We track next refresh scheduling in memory (service worker may sleep),
+ * so we persist "lastRefreshByTabId" inside STORAGE_KEY_LAST_ACTIVE as a nested map
+ * to keep it simple and avoid additional storage keys.
+ */
+
+function getRefreshStateFromMap(map) {
+  if (!map.__refreshState) map.__refreshState = {};
+  return map.__refreshState;
+}
+
+async function checkAndRefreshTabs() {
   const settings = await getSettings();
-  const { checkIntervalMinutes } = settings;
+  const { refreshRules } = settings;
 
-  await chrome.alarms.clear("TAB_SUSPENDER_CHECK");
+  if (!Array.isArray(refreshRules) || refreshRules.length === 0) return;
 
-  await chrome.alarms.create("TAB_SUSPENDER_CHECK", {
-    periodInMinutes: Math.max(1, checkIntervalMinutes)
+  const now = Date.now();
+  const tabs = await chrome.tabs.query({});
+
+  const lastActiveMap = await getLastActiveMap();
+  const refreshState = getRefreshStateFromMap(lastActiveMap);
+
+  for (const tab of tabs) {
+    if (tab.id == null) continue;
+    if (!isHttpUrl(tab.url)) continue;
+
+    const rule = findMatchingRefreshRule(tab.url, refreshRules);
+    if (!rule) continue;
+
+    const intervalMinutes = Math.max(1, Number(rule.intervalMinutes) || 1);
+    const intervalMs = intervalMinutes * 60 * 1000;
+
+    const key = String(tab.id);
+    const lastRefresh = Number(refreshState[key] || 0);
+
+    if (now - lastRefresh < intervalMs) continue;
+
+    // SAFE MODE:
+    // We cannot fully detect POST history reliably from SW.
+    // But we can avoid forcing reload of suspicious pages by using tab.url navigation,
+    // and by skipping pages likely to be in a "form submit" flow (heuristic).
+    const safeMode = rule.safeMode !== false;
+
+    try {
+      if (safeMode) {
+        // Heuristic skip for URLs that commonly represent form submission / stateful actions
+        if (looksLikeFormFlow(tab.url)) {
+          continue;
+        }
+
+        // Navigate to same URL (GET). This reduces chance of "resubmit form" prompt.
+        await chrome.tabs.update(tab.id, { url: tab.url });
+      } else {
+        // Hard refresh (may trigger resubmit prompt if the page was POST)
+        await chrome.tabs.reload(tab.id);
+      }
+
+      refreshState[key] = now;
+    } catch (e) {
+      console.warn("Failed to refresh tab", tab.id, tab.url, e);
+    }
+  }
+
+  await setLastActiveMap(lastActiveMap);
+}
+
+function findMatchingRefreshRule(url, refreshRules) {
+  for (const r of refreshRules) {
+    if (!r || !r.pattern) continue;
+    if (matchesPattern(url, r.pattern)) return r;
+  }
+  return null;
+}
+
+function looksLikeFormFlow(url) {
+  // Only a heuristic. You can customize.
+  const lower = url.toLowerCase();
+
+  // Typical patterns where refresh may cause actions to repeat
+  const risky = [
+    "/checkout",
+    "/payment",
+    "/pay",
+    "/order",
+    "/submit",
+    "/confirm",
+    "/confirmation",
+    "/login",
+    "/signin",
+    "/auth",
+    "callback",
+    "return_url=",
+    "redirect_uri=",
+    "state=",
+    "code="
+  ];
+
+  return risky.some((p) => lower.includes(p));
+}
+
+/**
+ * Alarm setup
+ */
+async function ensureAlarms() {
+  const settings = await getSettings();
+
+  const checkIntervalMinutes = Math.max(1, settings.checkIntervalMinutes || 1);
+
+  // Suspend alarm
+  await chrome.alarms.clear(ALARM_SUSPEND);
+  await chrome.alarms.create(ALARM_SUSPEND, {
+    periodInMinutes: checkIntervalMinutes
+  });
+
+  // Refresh alarm: we can reuse same interval to keep it simple.
+  // If you want, you can split a dedicated refreshIntervalMinutes later.
+  await chrome.alarms.clear(ALARM_REFRESH);
+  await chrome.alarms.create(ALARM_REFRESH, {
+    periodInMinutes: 1
   });
 }
 
-// Événement : l’extension vient d’être installée ou mise à jour
+/**
+ * Lifecycle
+ */
 chrome.runtime.onInstalled.addListener(async () => {
   const result = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
   if (!result[STORAGE_KEY_SETTINGS]) {
     await setSettings(DEFAULT_SETTINGS);
   }
-  await ensureAlarm();
+  await ensureAlarms();
 });
 
-// Événement : le service worker se réveille
 chrome.runtime.onStartup?.addListener(async () => {
-  await ensureAlarm();
+  await ensureAlarms();
 });
 
-// Événement : activation d’un onglet -> on met à jour son timestamp
-chrome.tabs.onActivated.addListener(async (activeInfo) => {
-  const { tabId } = activeInfo;
+/**
+ * Activity tracking
+ */
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   await updateLastActive(tabId);
 });
 
-// Événement : mise à jour d’un onglet
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  // Si l’onglet vient de finir de charger ou devient audible, on peut le considérer comme "actif récemment"
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (changeInfo.status === "complete" || changeInfo.audible === true) {
     await updateLastActive(tabId);
   }
 });
 
-// Événement : fermeture d’un onglet -> nettoyage de la map
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   const map = await getLastActiveMap();
   if (map[String(tabId)]) {
     delete map[String(tabId)];
-    await setLastActiveMap(map);
   }
+  if (map.__refreshState && map.__refreshState[String(tabId)]) {
+    delete map.__refreshState[String(tabId)];
+  }
+  await setLastActiveMap(map);
 });
 
-// Événement : l’alarme périodique se déclenche
+/**
+ * Alarm tick
+ */
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === "TAB_SUSPENDER_CHECK") {
+  if (alarm.name === ALARM_SUSPEND) {
     await checkAndSuspendTabs();
   }
+  if (alarm.name === ALARM_REFRESH) {
+    await checkAndRefreshTabs();
+  }
 });
 
-// Message depuis la page d’options pour mettre à jour les settings
+/**
+ * Options messaging
+ */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "UPDATE_SETTINGS") {
     (async () => {
       await setSettings(message.payload || {});
-      await ensureAlarm();
+      await ensureAlarms();
       sendResponse({ ok: true });
     })();
-    // Indique qu'on va répondre de façon async
     return true;
   }
+
   if (message?.type === "GET_SETTINGS") {
     (async () => {
       const settings = await getSettings();
